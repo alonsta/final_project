@@ -1,0 +1,6 @@
+.git
+.idea
+final_project.pdf
+**/__pycache__
+**/*.pyc
+web-server/tempdata/*

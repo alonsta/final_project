@@ -1,23 +1,26 @@
 from utils.Http import *
 from process_requests import process_req
 import json
+import os
 import socket
 import threading
 from datetime import datetime
 import file_cleanup
 
 def main():
+    port = int(os.environ.get("PORT", "8080"))
     ssocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    ssocket.bind(("0.0.0.0", 8080))
+    ssocket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    ssocket.bind(("0.0.0.0", port))
+    ssocket.listen(128)
 
-    print("Server running with HTTP " + str(datetime.now()), end="\n\n")
+    print(f"Server running with HTTP on port {port} " + str(datetime.now()), end="\n\n")
     cleanup_thread = threading.Thread(target=file_cleanup.main, daemon=True)
     cleanup_thread.start()
     print("file cleanup started")
     
     while True:
         try:
-            ssocket.listen()
             client_socket, client_address = ssocket.accept()
             print(str(datetime.now()) +  " - " + client_address[0] + " made a request")
             thread = threading.Thread(target=serve_client, args=(client_socket, client_address))

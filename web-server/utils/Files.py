@@ -12,7 +12,7 @@ class Files:
     def create_folder(info, response):
         
         try:
-            database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
+            database_access = DB(os.path.join(os.getcwd(), "web-server", "database", "data.sql"))
             folder_name = json.loads(info["body"])['folder_name']
             parent_id = json.loads(info["body"])['parent_id']
             server_key = json.loads(info["body"])['server_key']
@@ -56,7 +56,7 @@ class Files:
             Uses DB class to interface with the database located at 'web-server/database/data'.
         """
         auth_cookie_value = next((cookie for cookie in info["cookies"] if cookie[0] == "auth_cookie"), None)[1]
-        database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
+        database_access = DB(os.path.join(os.getcwd(), "web-server", "database", "data.sql"))
         try:
             parent = info["query_params"]["parent"]
         except:
@@ -98,7 +98,7 @@ class Files:
             and logs the error to the console.
         """
         
-        database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
+        database_access = DB(os.path.join(os.getcwd(), "web-server", "database", "data.sql"))
         server_key = info["query_params"]["key"]
 
         try:
@@ -316,7 +316,11 @@ class Files:
                 temp_file.write(final_content)
 
 
-            share_link = f"https://a9035.kcyber.net/share/{temp_file_id}"
+            public_url = os.environ.get("PUBLIC_URL")
+            if not public_url:
+                host = info.get("headers", {}).get("Host")
+                public_url = f"https://{host}" if host else "https://a9035.kcyber.net"
+            share_link = f"{public_url.rstrip('/')}/share/{temp_file_id}"
             response["headers"]["Content-Type"] = "application/json"
             response["body"] = json.dumps({
                 "success": True,
@@ -349,7 +353,7 @@ class Files:
                 - 'response_code': HTTP status code ('200' for success, '500' for error)
         """
         auth_cookie_value = next((cookie for cookie in info["cookies"] if cookie[0] == "auth_cookie"), None)[1]
-        database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
+        database_access = DB(os.path.join(os.getcwd(), "web-server", "database", "data.sql"))
         
         try:
             server_key = info["query_params"]["key"]
@@ -452,7 +456,7 @@ class Files:
             Exception: Handles any errors during the upload process
         """
         try:
-            database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
+            database_access = DB(os.path.join(os.getcwd(), "web-server", "database", "data.sql"))
             payload = json.loads(info["body"])
             index = payload.get("index")
             server_key = payload.get("key")
@@ -481,7 +485,7 @@ class Files:
     @staticmethod
     def upload_status(info, response):
         try:
-            database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
+            database_access = DB(os.path.join(os.getcwd(), "web-server", "database", "data.sql"))
             server_key = info["query_params"]["key"]
             auth_cookie_value = next((cookie for cookie in info["cookies"] if cookie[0] == "auth_cookie"), None)[1]
             status_info = database_access.get_uploaded_chunks(auth_cookie_value, server_key)
@@ -498,7 +502,7 @@ class Files:
     @staticmethod
     def complete_upload(info, response):
         try:
-            database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
+            database_access = DB(os.path.join(os.getcwd(), "web-server", "database", "data.sql"))
             payload = json.loads(info["body"])
             server_key = payload.get("key")
             if not server_key:
@@ -553,7 +557,7 @@ class Files:
             {'body': '{"success": "your file info was uploaded "}', 'response_code': '200 OK'}
         """
         try:
-            database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
+            database_access = DB(os.path.join(os.getcwd(), "web-server", "database", "data.sql"))
             file_name = json.loads(info["body"])['file_name']
             parent_id = json.loads(info["body"])['parent_id']
             server_key = json.loads(info["body"])['server_key']
