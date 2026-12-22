@@ -93,6 +93,9 @@ def process_req(http_request: json) -> bytes:
 
                         case "upload/chunk":
                             response = Files.upload_chunk(http_request, response)
+
+                        case "upload/complete":
+                            response = Files.complete_upload(http_request, response)
                         
                         case "create/folder":
                             response = Files.create_folder(http_request, response)
@@ -102,6 +105,8 @@ def process_req(http_request: json) -> bytes:
                             response = Files.get_file_content(http_request, response)
                         case "folder":
                             response = Files.folder_content(http_request, response)
+                        case "upload/status":
+                            response = Files.upload_status(http_request, response)
                 case "DELETE":
                     match http_request["path"]:
                         case "delete/file":

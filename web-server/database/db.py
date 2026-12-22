@@ -1,6 +1,7 @@
 import hmac
 import os
 import re
+import shutil
 import sqlite3
 import time
 import uuid
@@ -27,6 +28,25 @@ class DB:
         if os.path.commonpath([user_dir, file_path]) != user_dir:
             raise ValueError("Invalid file path")
         return file_path
+
+    @staticmethod
+    def _safe_user_chunk_dir(user_id: str, server_key: str) -> str:
+        DB._validate_server_key(server_key)
+        user_dir = os.path.abspath(os.path.join("web-server", "database", "files", str(user_id)))
+        chunk_dir = os.path.abspath(os.path.join(user_dir, server_key))
+        if os.path.commonpath([user_dir, chunk_dir]) != user_dir:
+            raise ValueError("Invalid chunk directory")
+        return chunk_dir
+
+    @staticmethod
+    def _safe_chunk_path(user_id: str, server_key: str, index: int) -> str:
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            raise ValueError("Invalid chunk index")
+        chunk_dir = DB._safe_user_chunk_dir(user_id, server_key)
+        chunk_path = os.path.abspath(os.path.join(chunk_dir, f"{index}.chunk"))
+        if os.path.commonpath([chunk_dir, chunk_path]) != chunk_dir:
+            raise ValueError("Invalid chunk path")
+        return chunk_path
 
     @staticmethod
     def _hash_password(password: str) -> str:
@@ -507,10 +527,9 @@ class DB:
                 ),
             )
             self._validate_server_key(server_key)
-            makedirs(f"web-server\\database\\files\\{user_id}", exist_ok=True)
-            file_path = self._safe_user_file_path(user_id, server_key)
-            with open(file_path, "wb"):
-                pass
+            if type == 1:
+                chunk_dir = self._safe_user_chunk_dir(user_id, server_key)
+                makedirs(chunk_dir, exist_ok=True)
 
             update_user_upload = """
             UPDATE users SET data_uploaded = ? WHERE id = ?
@@ -531,56 +550,37 @@ class DB:
 
     def upload_chunk(self, cookie_value: str, server_key: str, index: int, content: str) -> None:
         """
-            Uploads a chunk of data to the server and updates the file status if all chunks are uploaded.
-            Chunks are processed strictly in order starting from index 0.
+            Uploads a single chunk to O(1) per-chunk storage (<server_key>/<index>.chunk).
+            Chunks may arrive in parallel and in any order.
 
             Args:
                 cookie_value (str): The cookie value used to identify the user.
                 server_key (str): The unique key for the file on the server.
-                index (int): The index of the current chunk (0-based).
-                content (str): The content of the chunk to be uploaded.
+                index (int): The zero-based index of the current chunk.
+                content (str): The encrypted chunk payload.
         """
         try:
             user_id = self.check_cookie(cookie_value)
-            file_path = self._safe_user_file_path(user_id, server_key)
+            if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+                raise ValueError("Invalid chunk index")
 
-            while True:
-                try:
-                    if index == 0:
-                        if (
-                            not os.path.exists(file_path)
-                            or os.path.getsize(file_path) == 0
-                        ):
-                            with open(file_path, "w") as file:
-                                file.write(content)
-                            break
-                    else:
-                        with open(file_path, "r") as file:
-                            chunk_count = file.read().count("\n") + 1
+            row = self.cursor.execute(
+                "SELECT chunk_count FROM files WHERE server_key = ? AND owner_id = ?",
+                (server_key, user_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError("File metadata not found")
+            chunk_count = row[0]
+            if index >= chunk_count:
+                raise ValueError("Chunk index out of range")
 
-                        if chunk_count == index:
-                            with open(file_path, "a") as file:
-                                file.write("\n" + content)
-                            break
-
-                    time.sleep(0.05)
-
-                except Exception as e:
-                    time.sleep(0.05)
-                    continue
-
-            check_file_complete = """
-            SELECT chunk_count FROM files WHERE server_key = ? AND owner_id = ?
-            """
-            count = (
-                self.cursor.execute(check_file_complete, (server_key, user_id)).fetchone()[0]
-            )
-            if index + 1 == count:
-                self.cursor.execute(
-                    "UPDATE files SET status = 1 WHERE server_key = ? AND owner_id = ?",
-                    (server_key, user_id),
-                )
-                self.db_connection.commit()
+            chunk_dir = self._safe_user_chunk_dir(user_id, server_key)
+            makedirs(chunk_dir, exist_ok=True)
+            chunk_path = self._safe_chunk_path(user_id, server_key, index)
+            tmp_path = f"{chunk_path}.{uuid.uuid4().hex}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as file:
+                file.write(content)
+            os.replace(tmp_path, chunk_path)
 
         except sqlite3.Error as e:
             self.db_connection.rollback()
@@ -588,6 +588,57 @@ class DB:
         except ValueError as ve:
             self.db_connection.rollback()
             raise ve
+
+    def get_uploaded_chunks(self, cookie_value: str, server_key: str) -> dict:
+        user_id = self.check_cookie(cookie_value)
+        self._validate_server_key(server_key)
+        row = self.cursor.execute(
+            "SELECT chunk_count, status FROM files WHERE server_key = ? AND owner_id = ?",
+            (server_key, user_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("File not found")
+        chunk_count, status = row
+        chunk_dir = self._safe_user_chunk_dir(user_id, server_key)
+        uploaded = []
+        if os.path.isdir(chunk_dir):
+            for entry in os.listdir(chunk_dir):
+                if entry.endswith(".chunk"):
+                    stem = entry[:-6]
+                    if stem.isdigit():
+                        idx = int(stem)
+                        if 0 <= idx < chunk_count:
+                            uploaded.append(idx)
+        uploaded.sort()
+        return {
+            "uploaded_chunks": uploaded,
+            "chunk_count": chunk_count,
+            "status": status,
+        }
+
+    def complete_upload(self, cookie_value: str, server_key: str) -> list:
+        user_id = self.check_cookie(cookie_value)
+        self._validate_server_key(server_key)
+        row = self.cursor.execute(
+            "SELECT chunk_count FROM files WHERE server_key = ? AND owner_id = ?",
+            (server_key, user_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("File not found")
+        chunk_count = row[0]
+        missing = [
+            idx
+            for idx in range(chunk_count)
+            if not os.path.isfile(self._safe_chunk_path(user_id, server_key, idx))
+        ]
+        if missing:
+            return missing
+        self.cursor.execute(
+            "UPDATE files SET status = 1 WHERE server_key = ? AND owner_id = ?",
+            (server_key, user_id),
+        )
+        self.db_connection.commit()
+        return []
 
     def remove_file(self, cookie_value: str, server_key: str) -> None:
         """
@@ -651,6 +702,9 @@ class DB:
 
             self.db_connection.commit()
 
+            chunk_dir = self._safe_user_chunk_dir(user_id, server_key)
+            if os.path.isdir(chunk_dir):
+                shutil.rmtree(chunk_dir, ignore_errors=True)
             file_path = self._safe_user_file_path(user_id, server_key)
             if os.path.exists(file_path):
                 os.remove(file_path)
@@ -688,7 +742,7 @@ class DB:
             user_id = self.check_cookie(cookie_value)
             get_files_sql = """
             SELECT id, server_key, file_name, size, created, parent_id, type, chunk_count
-            FROM files WHERE owner_id = ? AND parent_id = ?
+            FROM files WHERE owner_id = ? AND parent_id = ? AND status = 1
             """
             
             self.cursor.execute(get_files_sql, (user_id, parent_id))
@@ -733,9 +787,15 @@ class DB:
             raise e
 
         try:
-            file_path = self._safe_user_file_path(user_id, server_key)
-            with open(file_path, "r") as file:
-                file_content = file.read().split("\n")
+            chunk_path = self._safe_chunk_path(user_id, server_key, index)
+            if os.path.isfile(chunk_path):
+                with open(chunk_path, "r", encoding="utf-8") as file:
+                    chunk_content = file.read()
+            else:
+                file_path = self._safe_user_file_path(user_id, server_key)
+                with open(file_path, "r", encoding="utf-8") as file:
+                    file_content = file.read().split("\n")
+                chunk_content = file_content[index + 1]
 
             file_size_sql = "SELECT size FROM files WHERE server_key = ? AND owner_id = ?"
             file_size_result = self.cursor.execute(
@@ -744,12 +804,13 @@ class DB:
             if file_size_result is None:
                 raise Exception("File does not exist") from None
             file_size = file_size_result[0]
-            update_downloaded_sql = (
-                "UPDATE users SET data_downloaded = data_downloaded + ? WHERE id = ?"
-            )
-            self.cursor.execute(update_downloaded_sql, (file_size, user_id))
-            self.db_connection.commit()
-            return file_content[index + 1]
+            if index == 0:
+                update_downloaded_sql = (
+                    "UPDATE users SET data_downloaded = data_downloaded + ? WHERE id = ?"
+                )
+                self.cursor.execute(update_downloaded_sql, (file_size, user_id))
+                self.db_connection.commit()
+            return chunk_content
         except TypeError:
             raise Exception("File does not exist") from None
         except sqlite3.Error as e:

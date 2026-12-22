@@ -1,6 +1,8 @@
 const dropZone = document.getElementById('files');
 const fileInput = document.getElementById('file');
 const CHUNK_SIZE = 1024 * 1024 * 2 ; // 2MB chunks
+const MAX_CONCURRENT_CHUNKS = 4;
+const MAX_CHUNK_RETRIES = 3;
 
 dropZone.addEventListener('dragenter', (e) => e.preventDefault());
 dropZone.addEventListener('dragover', (e) => e.preventDefault());
@@ -65,48 +67,96 @@ async function processFiles(password, files) {
     for (const file of files) {
         let fileId;
         let totalChunks = 0;
+        const resumeKey = `upload_resume:${parent_id}:${file.name}:${file.size}:${file.lastModified}`;
         try {
-            fileId = generateRandomId();
+            // Calculate chunk count
+            totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+            let uploadedSet = new Set();
+            let resumed = false;
+
+            const savedFileId = localStorage.getItem(resumeKey);
+            if (savedFileId) {
+                const status = await fetchUploadStatus(savedFileId);
+                if (status && status.status === 0 && status.chunk_count === totalChunks) {
+                    fileId = savedFileId;
+                    uploadedSet = new Set(status.uploaded_chunks || []);
+                    resumed = true;
+                } else {
+                    localStorage.removeItem(resumeKey);
+                }
+            }
+
+            if (!resumed) {
+                fileId = generateRandomId();
+            }
+
             const key = generateEncryptionKey(password, fileId);
             const encryptedFileName = CryptoJS.AES.encrypt(CryptoJS.enc.Utf8.parse(file.name), key).toString();
 
-            // Calculate chunk count
-            totalChunks = Math.ceil(file.size / CHUNK_SIZE);
-
             // --- Show progress for the current file ---
-            updateProgress('show', `Starting upload: ${file.name}`, 0);
+            const initialPct = totalChunks > 0 ? Math.round((uploadedSet.size / totalChunks) * 100) : 0;
+            updateProgress('show', resumed ? `Resuming upload: ${file.name} (${initialPct}%)` : `Starting upload: ${file.name}`, initialPct);
 
-            // Send file metadata first
-            const metadataResult = await sendFileMetadata(fileId, encryptedFileName, totalChunks, file.size, parent_id);
+            if (!resumed) {
+                // Send file metadata first
+                const metadataResult = await sendFileMetadata(fileId, encryptedFileName, totalChunks, file.size, parent_id);
 
-            if (!metadataResult.ok) {
-                if (metadataResult.reason === "quota") {
-                    showBubble("🚫 Upload denied: you've reached your 20GB storage limit.");
-                } else {
-                    showBubble("❌ Failed to send file metadata.");
+                if (!metadataResult.ok) {
+                    if (metadataResult.reason === "quota") {
+                        showBubble("🚫 Upload denied: you've reached your 20GB storage limit.");
+                    } else {
+                        showBubble("❌ Failed to send file metadata.");
+                    }
+                    return; 
                 }
-                return; 
+                localStorage.setItem(resumeKey, fileId);
             }
 
-
-            // Process file in chunks
-            for (let i = 0; i < totalChunks; i++) { // Use totalChunks
-                const start = i * CHUNK_SIZE;
-                const end = Math.min(start + CHUNK_SIZE, file.size);
-                const chunk = file.slice(start, end);
-
-                // Read chunk
-                const chunkData = await readChunk(chunk);
-                // Compress and encrypt chunk
-                const processedChunk = await compressAndEncryptChunk(chunkData, key);
-
-                // Send chunk
-                await uploadChunk(fileId, i, processedChunk);
-
-                // --- Update progress after each chunk ---
-                const percentComplete = Math.round(((i + 1) / totalChunks) * 100);
-                updateProgress('update', `Uploading ${file.name} ${percentComplete}%`, percentComplete);
+            // Build list of remaining chunk indices and upload in parallel with retry
+            const pendingIndices = [];
+            for (let i = 0; i < totalChunks; i++) {
+                if (!uploadedSet.has(i)) pendingIndices.push(i);
             }
+
+            let completedCount = uploadedSet.size;
+            let cursor = 0;
+
+            async function uploadWorker() {
+                while (true) {
+                    const pos = cursor++;
+                    if (pos >= pendingIndices.length) return;
+                    const i = pendingIndices[pos];
+                    const start = i * CHUNK_SIZE;
+                    const end = Math.min(start + CHUNK_SIZE, file.size);
+                    const chunk = file.slice(start, end);
+
+                    const chunkData = await readChunk(chunk);
+                    const processedChunk = await compressAndEncryptChunk(
+                        chunkData,
+                        key,
+                        fileId,
+                        i,
+                        i === totalChunks - 1
+                    );
+
+                    await uploadChunkWithRetry(fileId, i, processedChunk);
+
+                    completedCount++;
+                    const percentComplete = Math.round((completedCount / totalChunks) * 100);
+                    updateProgress('update', `Uploading ${file.name} ${percentComplete}%`, percentComplete);
+                }
+            }
+
+            const workers = [];
+            const workerCount = Math.min(MAX_CONCURRENT_CHUNKS, Math.max(1, pendingIndices.length));
+            for (let w = 0; w < workerCount; w++) {
+                workers.push(uploadWorker());
+            }
+            await Promise.all(workers);
+
+            // Explicitly finalize upload on the server
+            await completeFileUpload(fileId);
+            localStorage.removeItem(resumeKey);
 
              // --- Show success and hide after delay ---
              setTimeout(() => {
@@ -132,32 +182,18 @@ async function processFiles(password, files) {
                 }
 
                 try {
-                    const chunks = [];
-                    let chunkIndex = 0;
-
                     // --- Show Progress Indicator for Download ---
                      updateProgress('show', `Starting download: ${file.name}`, 0, false, true); // isDownload = true
 
-                    while (chunkIndex < totalChunks) { // Use totalChunks
-                        const response = await fetch(`/files/download?key=${fileId}&index=${chunkIndex}`, {
-                            method: 'GET',
-                            credentials: 'include'
-                        });
-
-                        if (response.ok) {
-                            const encryptedChunk = await response.text();
-                            const decryptedChunk = await decryptAndDecompressChunk(encryptedChunk, key);
-                            chunks.push(decryptedChunk);
-                            chunkIndex++;
-
-                             // --- Update Download Progress ---
-                            const percentComplete = Math.round((chunkIndex / totalChunks) * 100);
+                    const chunks = await downloadFileChunks(
+                        fileId,
+                        totalChunks,
+                        key,
+                        (doneCount) => {
+                            const percentComplete = Math.round((doneCount / totalChunks) * 100);
                             updateProgress('update', `Downloading ${file.name} ${percentComplete}%`, percentComplete, false, true);
-
-                        } else {
-                             throw new Error(`Chunk download failed (Index: ${chunkIndex}, Status: ${response.status})`);
                         }
-                    }
+                    );
 
                     // --- All chunks downloaded, prepare Blob ---
                     updateProgress('update', `Download complete: ${file.name}. Preparing file...`, 100, false, true);
@@ -328,23 +364,26 @@ async function readChunk(chunk) {
     });
 }
 
-async function compressAndEncryptChunk(chunkData, key) {
+async function compressAndEncryptChunk(chunkData, key, fileId, chunkIndex, isFinal) {
     // Compress chunk
     const compressed = pako.deflate(new Uint8Array(chunkData));
-    
-    // Convert to base64 in smaller chunks to avoid stack overflow
-    const chunkSize = 32768; // 32KB chunks for string conversion
-    let binary = '';
-    for (let i = 0; i < compressed.length; i += chunkSize) {
-        const slice = compressed.subarray(i, i + chunkSize);
-        binary += String.fromCharCode.apply(null, slice);
-    }
-    
-    // Convert to base64
-    const base64 = btoa(binary);
-    
-    // Encrypt
-    return CryptoJS.AES.encrypt(base64, key).toString();
+
+    // Authenticated AES-256-GCM encryption with index/file/finality AAD
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const cryptoKey = await importAesGcmKey(key, ['encrypt']);
+    const aad = buildChunkAad(fileId, chunkIndex, isFinal);
+    const encryptedBuffer = await crypto.subtle.encrypt(
+        { name: 'AES-GCM', iv, additionalData: aad },
+        cryptoKey,
+        compressed
+    );
+
+    const encryptedBytes = new Uint8Array(encryptedBuffer);
+    const combined = new Uint8Array(iv.length + encryptedBytes.length);
+    combined.set(iv, 0);
+    combined.set(encryptedBytes, iv.length);
+
+    return 'GCM1:' + bytesToBase64(combined);
 }
 
 
@@ -363,7 +402,55 @@ async function uploadChunk(fileId, index, chunk) {
     });
     
     if (!response.ok) {
-        throw new Error(`Failed to upload chunk ${index}`);
+        const err = new Error(`Failed to upload chunk ${index} (Status: ${response.status})`);
+        err.status = response.status;
+        throw err;
+    }
+}
+
+async function uploadChunkWithRetry(fileId, index, chunk, maxRetries = MAX_CHUNK_RETRIES) {
+    let lastError;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+            await uploadChunk(fileId, index, chunk);
+            return;
+        } catch (err) {
+            lastError = err;
+            if (err.status && err.status >= 400 && err.status < 500) {
+                throw err;
+            }
+            if (attempt < maxRetries) {
+                await new Promise(r => setTimeout(r, 500 * Math.pow(2, attempt)));
+            }
+        }
+    }
+    throw lastError;
+}
+
+async function fetchUploadStatus(fileId) {
+    try {
+        const response = await fetch(`/files/upload/status?key=${encodeURIComponent(fileId)}`, {
+            method: 'GET',
+            credentials: 'include'
+        });
+        if (!response.ok) return null;
+        return await response.json();
+    } catch {
+        return null;
+    }
+}
+
+async function completeFileUpload(fileId) {
+    const response = await fetch('/files/upload/complete', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ key: fileId }),
+        credentials: 'include'
+    });
+    if (!response.ok) {
+        throw new Error(`Failed to finalize upload (Status: ${response.status})`);
     }
 }
 

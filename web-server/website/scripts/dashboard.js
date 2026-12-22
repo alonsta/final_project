@@ -409,32 +409,18 @@ async function loadUserFiles() {
                   }
 
                   try {
-                      const chunks = [];
-                      let chunkIndex = 0;
-
                       // --- Show Progress Indicator for Download ---
                       updateProgress('show', `Starting download: ${decryptedFileName}`, 0, false, true); // isDownload = true
 
-                      while (chunkIndex < chunk_count) {
-                          const response = await fetch(`/files/download?key=${server_key}&index=${chunkIndex}`, {
-                              method: 'GET',
-                              credentials: 'include'
-                          });
-
-                          if (response.ok) {
-                              const encryptedChunk = await response.text();
-                              const decryptedChunk = await decryptAndDecompressChunk(encryptedChunk, encryptionKey);
-                              chunks.push(decryptedChunk);
-                              chunkIndex++;
-
-                              // --- Update Download Progress ---
-                              const percentComplete = Math.round((chunkIndex / chunk_count) * 100);
+                      const chunks = await downloadFileChunks(
+                          server_key,
+                          chunk_count,
+                          encryptionKey,
+                          (doneCount) => {
+                              const percentComplete = Math.round((doneCount / chunk_count) * 100);
                               updateProgress('update', `Downloading ${decryptedFileName} ${percentComplete}%`, percentComplete, false, true);
-
-                          } else {
-                              throw new Error(`Chunk download failed (Index: ${chunkIndex}, Status: ${response.status})`);
                           }
-                      }
+                      );
 
                       // --- All chunks downloaded, prepare Blob ---
                       updateProgress('update', `Download complete: ${decryptedFileName}. Preparing file...`, 100, false, true);
@@ -598,20 +584,128 @@ async function loadUserFiles() {
 
 }
 
-async function decryptAndDecompressChunk(encryptedChunk, key) {
-    // Decrypt
-    const decrypted = CryptoJS.AES.decrypt(encryptedChunk, key);
-    const base64 = decrypted.toString(CryptoJS.enc.Utf8);
-    
-    // Convert base64 to binary
+function hexToBytes(hex) {
+    const bytes = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < bytes.length; i++) {
+        bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+    }
+    return bytes;
+}
+
+function bytesToBase64(bytes) {
+    const step = 32768;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += step) {
+        const slice = bytes.subarray(i, i + step);
+        binary += String.fromCharCode.apply(null, slice);
+    }
+    return btoa(binary);
+}
+
+function base64ToBytes(base64) {
     const binary = atob(base64);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) {
         bytes[i] = binary.charCodeAt(i);
     }
-    
-    // Decompress
+    return bytes;
+}
+
+function buildChunkAad(fileId, chunkIndex, isFinal) {
+    return new TextEncoder().encode(`v2:${fileId}:${chunkIndex}:${isFinal ? 1 : 0}`);
+}
+
+async function importAesGcmKey(hexKey, usages) {
+    return crypto.subtle.importKey(
+        'raw',
+        hexToBytes(hexKey),
+        { name: 'AES-GCM' },
+        false,
+        usages
+    );
+}
+
+async function decryptAndDecompressChunk(encryptedChunk, key, fileId, chunkIndex, isFinal) {
+    if (encryptedChunk.startsWith('GCM1:')) {
+        const raw = base64ToBytes(encryptedChunk.slice(5));
+        if (raw.length < 28) {
+            throw new Error(`Corrupted GCM chunk at index ${chunkIndex}`);
+        }
+        const iv = raw.subarray(0, 12);
+        const ciphertextWithTag = raw.subarray(12);
+        const cryptoKey = await importAesGcmKey(key, ['decrypt']);
+        const aad = buildChunkAad(fileId, chunkIndex, isFinal);
+        const decryptedBuffer = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv, additionalData: aad },
+            cryptoKey,
+            ciphertextWithTag
+        );
+        return pako.inflate(new Uint8Array(decryptedBuffer));
+    }
+
+    // Legacy CryptoJS AES-CBC fallback
+    const decrypted = CryptoJS.AES.decrypt(encryptedChunk, key);
+    const base64 = decrypted.toString(CryptoJS.enc.Utf8);
+    const bytes = base64ToBytes(base64);
     return pako.inflate(bytes);
+}
+
+async function fetchChunkWithRetry(server_key, chunkIndex, maxRetries = 3) {
+    let lastError;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+            const response = await fetch(`/files/download?key=${server_key}&index=${chunkIndex}`, {
+                method: 'GET',
+                credentials: 'include'
+            });
+            if (response.ok) {
+                return await response.text();
+            }
+            if (response.status >= 400 && response.status < 500) {
+                throw new Error(`Chunk download failed (Index: ${chunkIndex}, Status: ${response.status})`);
+            }
+            lastError = new Error(`Chunk download failed (Index: ${chunkIndex}, Status: ${response.status})`);
+        } catch (err) {
+            lastError = err;
+            if (err.message && /Status: 4\d\d/.test(err.message)) throw err;
+        }
+        if (attempt < maxRetries) {
+            await new Promise(r => setTimeout(r, 500 * Math.pow(2, attempt)));
+        }
+    }
+    throw lastError;
+}
+
+async function downloadFileChunks(server_key, chunk_count, encryptionKey, onProgress, concurrency = 4) {
+    const chunks = new Array(chunk_count);
+    let nextIndex = 0;
+    let completed = 0;
+
+    async function worker() {
+        while (true) {
+            const idx = nextIndex++;
+            if (idx >= chunk_count) return;
+            const encryptedChunk = await fetchChunkWithRetry(server_key, idx);
+            const decryptedChunk = await decryptAndDecompressChunk(
+                encryptedChunk,
+                encryptionKey,
+                server_key,
+                idx,
+                idx === chunk_count - 1
+            );
+            chunks[idx] = decryptedChunk;
+            completed++;
+            if (onProgress) onProgress(completed);
+        }
+    }
+
+    const workers = [];
+    const workerCount = Math.min(concurrency, Math.max(1, chunk_count));
+    for (let w = 0; w < workerCount; w++) {
+        workers.push(worker());
+    }
+    await Promise.all(workers);
+    return chunks;
 }
 
 function generateEncryptionKey(password, fileId) {

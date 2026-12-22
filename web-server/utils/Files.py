@@ -201,24 +201,26 @@ class Files:
             decrypted = unpad(decrypted_padded)
             return decrypted.decode('utf-8')
 
-        def decrypt_and_decompress_chunk(encrypted_chunk: str, key: str) -> bytes:
+        def decrypt_and_decompress_chunk(encrypted_chunk: str, key: str, file_id: str, chunk_index: int, is_final: bool) -> bytes:
             """
-            Decrypts a single base64-encoded chunk of data using AES and decompresses it using zlib.
-
-            The chunk must have been encrypted using OpenSSL-compatible AES with "Salted__" format and 
-            then double base64-encoded (first for encryption, then after compression).
-
-            Args:
-                encrypted_chunk (str): The encrypted and base64-encoded string chunk.
-                key (str): The password used for AES decryption.
-
-            Returns:
-                bytes: The decompressed binary data of the original chunk.
-
-            Raises:
-                Exception: If decryption or decompression fails.
+            Decrypts a single chunk (AES-256-GCM with index-bound AAD, or legacy OpenSSL AES-CBC)
+            and decompresses it using zlib.
             """
             try:
+                if encrypted_chunk.startswith("GCM1:"):
+                    raw = base64.b64decode(encrypted_chunk[5:])
+                    if len(raw) < 28:
+                        raise ValueError("Truncated GCM chunk")
+                    iv = raw[:12]
+                    tag = raw[-16:]
+                    ciphertext = raw[12:-16]
+                    aad = f"v2:{file_id}:{chunk_index}:{1 if is_final else 0}".encode("utf-8")
+                    key_bytes = bytes.fromhex(key)
+                    cipher = AES.new(key_bytes, AES.MODE_GCM, nonce=iv)
+                    cipher.update(aad)
+                    compressed = cipher.decrypt_and_verify(ciphertext, tag)
+                    return zlib.decompress(compressed)
+
                 encrypted = base64.b64decode(encrypted_chunk)
 
                 if encrypted[:8] != b"Salted__":
@@ -270,18 +272,29 @@ class Files:
             return response
 
         try:
-            file_path = DB._safe_user_file_path(user_id, server_key)
-            if not os.path.isfile(file_path):
-                raise FileNotFoundError("Encrypted file not found")
+            chunk_count = metadata[5]
+            chunk_dir = DB._safe_user_chunk_dir(user_id, server_key)
+            encrypted_chunks = []
+            if os.path.isdir(chunk_dir):
+                for idx in range(chunk_count):
+                    chunk_path = DB._safe_chunk_path(user_id, server_key, idx)
+                    if not os.path.isfile(chunk_path):
+                        raise FileNotFoundError(f"Missing chunk {idx}")
+                    with open(chunk_path, "r", encoding="utf-8") as chunk_file:
+                        encrypted_chunks.append(chunk_file.read().strip())
+            else:
+                file_path = DB._safe_user_file_path(user_id, server_key)
+                if not os.path.isfile(file_path):
+                    raise FileNotFoundError("Encrypted file not found")
+                with open(file_path, "r", encoding="utf-8") as file:
+                    encrypted_chunks = [c.strip() for c in file.read().splitlines() if c.strip()]
 
-            with open(file_path, "r", encoding="utf-8") as file:
-                encrypted_chunks = file.read().splitlines()
-
+            total = len(encrypted_chunks)
             decrypted_chunks = []
-            for chunk in encrypted_chunks:
-                if not chunk.strip():
-                    continue
-                decrypted_data = decrypt_and_decompress_chunk(chunk.strip(), password)
+            for idx, chunk in enumerate(encrypted_chunks):
+                decrypted_data = decrypt_and_decompress_chunk(
+                    chunk, password, server_key, idx, idx == total - 1
+                )
                 decrypted_chunks.append(decrypted_data)
 
             final_content = b''.join(decrypted_chunks)
@@ -440,15 +453,17 @@ class Files:
         """
         try:
             database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
-            index = json.loads(info["body"])["index"] + 1
-            server_key = json.loads(info["body"])["key"]
-            content = json.loads(info["body"])["data"]
+            payload = json.loads(info["body"])
+            index = payload.get("index")
+            server_key = payload.get("key")
+            content = payload.get("data")
 
-            if not(index and server_key and content):
+            if index is None or not isinstance(index, int) or isinstance(index, bool) or index < 0 or not server_key or not content:
                 response["body"] = json.dumps({"failed": "boohoo "})
+                response["headers"] = {"Content-Type": "application/json"}
+                response["response_code"] = "400 Bad Request"
                 return response
 
-        
             auth_cookie_value = next((cookie for cookie in info["cookies"] if cookie[0] == "auth_cookie"), None)[1]
             database_access.upload_chunk(auth_cookie_value, server_key, index, content)
             
@@ -459,6 +474,53 @@ class Files:
 
         except Exception as e:
             response["body"] = json.dumps({"failed": "couldn't upload chunk", "message": "problem uploading chunk"})
+            response["headers"] = {"Content-Type": "application/json"}
+            response["response_code"] = "500"
+            return response
+
+    @staticmethod
+    def upload_status(info, response):
+        try:
+            database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
+            server_key = info["query_params"]["key"]
+            auth_cookie_value = next((cookie for cookie in info["cookies"] if cookie[0] == "auth_cookie"), None)[1]
+            status_info = database_access.get_uploaded_chunks(auth_cookie_value, server_key)
+            response["body"] = json.dumps(status_info)
+            response["headers"] = {"Content-Type": "application/json"}
+            response["response_code"] = "200 OK"
+            return response
+        except Exception as e:
+            response["body"] = json.dumps({"failed": "couldn't fetch upload status", "message": str(e)})
+            response["headers"] = {"Content-Type": "application/json"}
+            response["response_code"] = "404 Not Found"
+            return response
+
+    @staticmethod
+    def complete_upload(info, response):
+        try:
+            database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
+            payload = json.loads(info["body"])
+            server_key = payload.get("key")
+            if not server_key:
+                response["body"] = json.dumps({"failed": "missing key"})
+                response["headers"] = {"Content-Type": "application/json"}
+                response["response_code"] = "400 Bad Request"
+                return response
+
+            auth_cookie_value = next((cookie for cookie in info["cookies"] if cookie[0] == "auth_cookie"), None)[1]
+            missing = database_access.complete_upload(auth_cookie_value, server_key)
+            if missing:
+                response["body"] = json.dumps({"failed": "missing chunks", "missing": missing})
+                response["headers"] = {"Content-Type": "application/json"}
+                response["response_code"] = "400 Bad Request"
+                return response
+
+            response["body"] = json.dumps({"success": "upload finalized"})
+            response["headers"] = {"Content-Type": "application/json"}
+            response["response_code"] = "200 OK"
+            return response
+        except Exception as e:
+            response["body"] = json.dumps({"failed": "couldn't finalize upload", "message": str(e)})
             response["headers"] = {"Content-Type": "application/json"}
             response["response_code"] = "500"
             return response
