@@ -60,7 +60,8 @@ document.getElementById("auth-form").addEventListener("submit", async function (
       }).then(response => response.json())
         .then(data => {
           if (data.success) {
-            document.cookie = "pass=" + password +"; path=/; max-age=86400; secure; samesite=strict";
+            sessionStorage.setItem("pass", password);
+            document.cookie = "pass=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/; secure; samesite=strict";
             window.location.href = "/pages/dashboard.html";
           } else {
             alert(data.message);
@@ -83,7 +84,8 @@ document.getElementById("auth-form").addEventListener("submit", async function (
     .then(async data => {
       if (data.success) {
         if(data.elevation == 0){
-        document.cookie = "pass=" + password +"; path=/; max-age=86400; secure; samesite=strict";
+        sessionStorage.setItem("pass", password);
+        document.cookie = "pass=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/; secure; samesite=strict";
         window.location.href = "/pages/dashboard.html";
         } else if(data.elevation == 1){
           window.location.href = "/pages/admin.html";

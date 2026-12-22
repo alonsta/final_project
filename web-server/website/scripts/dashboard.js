@@ -1,4 +1,4 @@
-const storedPassword = getCookie("pass");
+const storedPassword = sessionStorage.getItem("pass");
 let folderIdStack = [];
 let currentLoadToken = null; // Token to track the current load operation
 let backButtonCooldown = false;
@@ -86,7 +86,7 @@ async function createFolder(name, parentId) {
     {alert("Folder name too long!"); return;}
 
   let server_key = generateRandomId();
-  let password = getCookie("pass");
+  let password = sessionStorage.getItem("pass");
   let key = generateEncryptionKey(password, server_key);
   let encryptedFolderName = CryptoJS.AES.encrypt(CryptoJS.enc.Utf8.parse(name), key).toString();
 
@@ -339,7 +339,7 @@ async function loadUserStats() {
 async function loadUserFiles() {
     const thisToken = Symbol();
     currentLoadToken = thisToken; // Set the current load token
-    const password = getCookie("pass");
+    const password = sessionStorage.getItem("pass");
     const fileSection = document.getElementById('files_grid');
 
     fileSection.querySelectorAll('.file-item').forEach(item => item.remove());
