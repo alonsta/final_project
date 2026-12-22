@@ -65,6 +65,8 @@ def process_req(http_request: json) -> bytes:
                             response = User.login(http_request["body"], response)
                         case "signup":
                             response = User.signup(http_request["body"], response)
+                        case "logout":
+                            response = User.logout(http_request, response)
                 case "PUT":
                     # might add some functions that have to do with the user's account and data
                     pass

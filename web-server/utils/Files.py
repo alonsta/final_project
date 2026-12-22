@@ -1,6 +1,7 @@
 import json
 from database.db import DB
 import os
+import re
 from Crypto.Cipher import AES
 import zlib
 import base64
@@ -269,8 +270,8 @@ class Files:
             return response
 
         try:
-            file_path = os.path.join("web-server", "database", "files", user_id, f"{server_key}.txt")
-            if not os.path.exists(file_path):
+            file_path = DB._safe_user_file_path(user_id, server_key)
+            if not os.path.isfile(file_path):
                 raise FileNotFoundError("Encrypted file not found")
 
             with open(file_path, "r", encoding="utf-8") as file:
@@ -289,11 +290,14 @@ class Files:
             share_cookie = database_access.create_cookie(user_id, "share_cookie")
             
             decrypted_name = decrypt_string(name, password)
-            file_extension = decrypted_name.split('.')[-1]
+            raw_ext = decrypted_name.split('.')[-1] if '.' in decrypted_name else "bin"
+            file_extension = re.sub(r"[^A-Za-z0-9]", "", raw_ext)[:16] or "bin"
             temp_file_id = f"{share_cookie[1]}.{file_extension}"
-            temp_dir = os.path.join("web-server", "tempdata")
+            temp_dir = os.path.abspath(os.path.join("web-server", "tempdata"))
             os.makedirs(temp_dir, exist_ok=True)
-            temp_file_path = os.path.join(temp_dir, f"{temp_file_id}")
+            temp_file_path = os.path.abspath(os.path.join(temp_dir, f"{temp_file_id}"))
+            if os.path.commonpath([temp_dir, temp_file_path]) != temp_dir:
+                raise ValueError("Invalid temporary file path")
 
             with open(temp_file_path, "wb") as temp_file:
                 temp_file.write(final_content)
@@ -377,14 +381,17 @@ class Files:
         """
         try:
             temp_file_id = info["path"]
+            if not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9]{1,16})?", temp_file_id):
+                raise ValueError("Invalid shared file identifier")
             cookie_part = temp_file_id.split(".")[0]
 
             db_path = os.path.join(os.getcwd(), "web-server", "database", "data.sql")
             database_access = DB(db_path)
-            database_access.check_cookie(cookie_part)
+            database_access.check_cookie(cookie_part, expected_key="share_cookie")
 
-            temp_file_path = os.path.join("web-server", "tempdata", temp_file_id)
-            if not os.path.exists(temp_file_path):
+            temp_dir = os.path.abspath(os.path.join("web-server", "tempdata"))
+            temp_file_path = os.path.abspath(os.path.join(temp_dir, temp_file_id))
+            if os.path.commonpath([temp_dir, temp_file_path]) != temp_dir or not os.path.isfile(temp_file_path):
                 raise FileNotFoundError("Shared file not found or expired")
 
             with open(temp_file_path, "rb") as f:

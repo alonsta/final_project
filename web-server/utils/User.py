@@ -1,8 +1,14 @@
 import json
 from database.db import DB
 import os
+import threading
+import time
 
 class User:
+    _login_lock = threading.Lock()
+    _failed_logins = {}
+    MAX_FAILED_ATTEMPTS = 5
+    LOCKOUT_SECONDS = 60
     
     @staticmethod
     def admin_info(info, response):
@@ -115,19 +121,57 @@ class User:
             Exception: Any database or authentication errors are caught and included in the error response
         """
         info = json.loads(info)
+        username = info.get("username", "")
+        now = time.time()
+        with User._login_lock:
+            attempts, locked_until = User._failed_logins.get(username, (0, 0.0))
+            if locked_until > now:
+                remaining = int(locked_until - now) + 1
+                response["body"] = json.dumps({
+                    "failed": "too many login attempts",
+                    "message": f"Too many failed login attempts. Try again in {remaining} seconds."
+                })
+                response["headers"] = {"Content-Type": "application/json"}
+                response["response_code"] = "429 Too Many Requests"
+                return response
+
         database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
         try:
             cookie = database_access.login(info["username"], info["password"])
+            with User._login_lock:
+                User._failed_logins.pop(username, None)
             priv = database_access.check_privilages(cookie[1])
             response["body"] = json.dumps({"success": "logged in", "elevation": priv })
             response["headers"] = {"Content-Type": "application/json"}
             response["response_code"] = "200 OK"
             response["cookies"] = [cookie]
         except Exception as e:
+            with User._login_lock:
+                attempts, _ = User._failed_logins.get(username, (0, 0.0))
+                attempts += 1
+                locked_until = time.time() + User.LOCKOUT_SECONDS if attempts >= User.MAX_FAILED_ATTEMPTS else 0.0
+                User._failed_logins[username] = (attempts, locked_until)
             response["body"] = json.dumps({"failed": "couldnt confirm login attempt","message": "error logging in"})
             response["headers"] = {"Content-Type": "application/json"}
-            response["response_code"] = "500"
+            response["response_code"] = "401 Unauthorized"
         
+        return response
+
+    @staticmethod
+    def logout(info, response):
+        database_access = DB(os.getcwd() + "\\web-server\\database\\data.sql")
+        try:
+            auth_cookie = next((cookie for cookie in info["cookies"] if cookie[0] == "auth_cookie"), None)
+            if auth_cookie:
+                database_access.logout(auth_cookie[1])
+            response["body"] = json.dumps({"success": "logged out"})
+            response["headers"] = {"Content-Type": "application/json"}
+            response["response_code"] = "200 OK"
+            response["cookies"] = [("auth_cookie", "", "1970-01-01 00:00:00")]
+        except Exception as e:
+            response["body"] = json.dumps({"failed": "couldnt log out", "message": "error logging out"})
+            response["headers"] = {"Content-Type": "application/json"}
+            response["response_code"] = "500"
         return response
     
     @staticmethod

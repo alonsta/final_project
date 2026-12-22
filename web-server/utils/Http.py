@@ -148,7 +148,7 @@ def d2h(response: dict) -> bytes:
         for cookie in response["cookies"]:
             expiration_date = datetime.strptime(cookie[2], "%Y-%m-%d %H:%M:%S")
             formatted_expiration = expiration_date.strftime("%a, %d %b %Y %H:%M:%S GMT")
-            http_headers += f"Set-Cookie: {cookie[0]}={cookie[1]};expires={formatted_expiration};path=/\r\n"
+            http_headers += f"Set-Cookie: {cookie[0]}={cookie[1]}; expires={formatted_expiration}; path=/; HttpOnly; Secure; SameSite=Strict\r\n"
     
     http_headers += f"Date: {datetime.now(UTC).strftime('%Y:%m:%d %H:%M:%S %Z %z')}\r\n"
     http_headers += f"Content-Length: {len(response['body'])}\r\n\r\n"

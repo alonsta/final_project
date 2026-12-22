@@ -167,7 +167,12 @@ function switchTab(tabName) {
   }
 }
 
-document.getElementById('logout-btn').addEventListener('click', () => {
+document.getElementById('logout-btn').addEventListener('click', async () => {
+  try {
+    await fetch('/users/logout', { method: 'POST', credentials: 'include' });
+  } catch (e) {
+    console.error('Logout request failed:', e);
+  }
 
   localStorage.clear();
   sessionStorage.clear();
@@ -266,16 +271,16 @@ async function loadUserStats() {
     let accountAge = formatCustomDate(creation_time);
 
     statsDiv.innerHTML = `
-      <h2 style="text-align:center;">Welcome back, <strong>${username}</strong>! 🎉</h2>
+      <h2 style="text-align:center;">Welcome back, <strong id="welcomeUsername"></strong>! 🎉</h2>
       <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 20px; margin-top: 20px;">
         <div style="background: #f0f9ff; padding: 15px; border-radius: 10px; text-align: center;">
           <h3>📂 Files</h3>
-          <p style="font-size: 1.5em;">${fileCount}</p>
+          <p id="statsFileCount" style="font-size: 1.5em;"></p>
           <small>Total files on system</small>
         </div>
         <div style="background: #fff8e1; padding: 15px; border-radius: 10px; text-align: center;">
           <h3>📅 Account creation</h3>
-          <p style="font-size: 1.5em;">${accountAge}</p>
+          <p id="statsAccountAge" style="font-size: 1.5em;"></p>
         </div>
         <div style="background: #fff3e0; padding: 15px; border-radius: 10px; text-align: center;">
           <h3>💾 Server Space</h3>
@@ -286,6 +291,9 @@ async function loadUserStats() {
         </div>
       </div>
     `;
+    document.getElementById('welcomeUsername').textContent = username;
+    document.getElementById('statsFileCount').textContent = fileCount;
+    document.getElementById('statsAccountAge').textContent = accountAge;
 
     userChart = new Chart(ctx, {
       type: 'bar',

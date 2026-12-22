@@ -80,7 +80,7 @@ document.getElementById("auth-form").addEventListener("submit", async function (
       body: JSON.stringify({ username, password })
     })
     .then(response => response.json())
-    .then(data => {
+    .then(async data => {
       if (data.success) {
         if(data.elevation == 0){
         document.cookie = "pass=" + password +"; path=/; max-age=86400; secure; samesite=strict";
@@ -89,11 +89,13 @@ document.getElementById("auth-form").addEventListener("submit", async function (
           window.location.href = "/pages/admin.html";
         }
       } else {
+        const submitButton = document.getElementById("submit_button");
+        submitButton.disabled = true;
         alert(data.message);
-        new Promise(resolve => setTimeout(resolve, 1000));
-        alert("You have been locked out for 5 seconds due to failed login attempt.");
-        // Wait for 10 seconds before allowing another attempt
-        new Promise(resolve => setTimeout(resolve, 10000));
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        alert("You have been locked out for 10 seconds due to failed login attempt.");
+        await new Promise(resolve => setTimeout(resolve, 10000));
+        submitButton.disabled = false;
         alert("You can try again now.");
       }
     })

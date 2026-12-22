@@ -1,15 +1,51 @@
+import hmac
 import os
+import re
 import sqlite3
 import time
 import uuid
 from datetime import datetime, timedelta
 from os import makedirs
-from hashlib import sha256
+from hashlib import sha256, pbkdf2_hmac
 
 
 class DB:
 
     MAX_STORAGE_BYTES = 20 * 1024 * 1024 * 1024  # 20 GB
+
+    @staticmethod
+    def _validate_server_key(server_key: str) -> str:
+        if not isinstance(server_key, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", server_key):
+            raise ValueError("Invalid server_key")
+        return server_key
+
+    @staticmethod
+    def _safe_user_file_path(user_id: str, server_key: str) -> str:
+        DB._validate_server_key(server_key)
+        user_dir = os.path.abspath(os.path.join("web-server", "database", "files", str(user_id)))
+        file_path = os.path.abspath(os.path.join(user_dir, f"{server_key}.txt"))
+        if os.path.commonpath([user_dir, file_path]) != user_dir:
+            raise ValueError("Invalid file path")
+        return file_path
+
+    @staticmethod
+    def _hash_password(password: str) -> str:
+        salt = os.urandom(16).hex()
+        iterations = 200000
+        derived = pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), iterations).hex()
+        return f"pbkdf2_sha256${iterations}${salt}${derived}"
+
+    @staticmethod
+    def _verify_password(username: str, password: str, stored_hash: str) -> tuple:
+        if stored_hash.startswith("pbkdf2_sha256$"):
+            try:
+                _, iter_str, salt, expected = stored_hash.split("$", 3)
+                derived = pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), int(iter_str)).hex()
+                return hmac.compare_digest(derived, expected), False
+            except Exception:
+                return False, False
+        legacy = sha256((username + password).encode("utf-8")).hexdigest()
+        return hmac.compare_digest(legacy, stored_hash), True
 
     def __init__(self, db_path: str) -> None:
         self.db_connection = sqlite3.connect(db_path)
@@ -175,7 +211,7 @@ class DB:
             Raises:
                 Exception: If the cookie is invalid or has expired.
         """
-        check_cookie_sql = """SELECT owner_id, expiration FROM cookies WHERE value = ?"""
+        check_cookie_sql = """SELECT owner_id, expiration FROM cookies WHERE value = ? AND key = 'auth_cookie'"""
         self.cursor.execute(check_cookie_sql, (cookie_value,))
         query_result = self.cursor.fetchone()
 
@@ -225,7 +261,7 @@ class DB:
         except Exception as e:
             raise e
         
-    def check_cookie(self, cookie_value: str) -> str:
+    def check_cookie(self, cookie_value: str, expected_key: str = "auth_cookie") -> str:
         """
             Checks if the provided cookie value exists in the database and is not expired.
 
@@ -243,9 +279,9 @@ class DB:
                 Exception: If the cookie is invalid or has expired.
         """
         
-        check_cookie_sql = """SELECT owner_id, expiration FROM cookies WHERE value = ?
+        check_cookie_sql = """SELECT owner_id, expiration FROM cookies WHERE value = ? AND key = ?
         """
-        self.cursor.execute(check_cookie_sql, (cookie_value,))
+        self.cursor.execute(check_cookie_sql, (cookie_value, expected_key))
         query_result = self.cursor.fetchone()
 
         if query_result:
@@ -286,8 +322,7 @@ class DB:
                 raise Exception("user already exists") from None
 
             user_id = str(uuid.uuid4())
-            hash_str = username + password
-            pass_hash = sha256(hash_str.encode('utf-8')).hexdigest()
+            pass_hash = self._hash_password(password)
             self.cursor.execute(
                 user_adding_sql,
                 (
@@ -332,15 +367,23 @@ class DB:
                             database operation.
                 sqlite3.Error: If there is an SQLite-related error.
         """
-        hash_str = username + password
-        pass_hash = sha256(hash_str.encode('utf-8')).hexdigest()
-        id_retrieving_sql = "SELECT id FROM users WHERE username = ? AND password = ?"
+        id_retrieving_sql = "SELECT id, password FROM users WHERE username = ?"
         try:
-            self.cursor.execute(id_retrieving_sql, (username, pass_hash))
+            self.cursor.execute(id_retrieving_sql, (username,))
             query_result = self.cursor.fetchone()
 
             if query_result is not None:
-                user_id = query_result[0]
+                user_id, stored_hash = query_result
+                valid, needs_upgrade = self._verify_password(username, password, stored_hash)
+                if not valid:
+                    raise Exception("Wrong login information")
+
+                if needs_upgrade:
+                    self.cursor.execute(
+                        "UPDATE users SET password = ? WHERE id = ?",
+                        (self._hash_password(password), user_id),
+                    )
+                    self.db_connection.commit()
 
                 cookie = self.create_cookie(user_id)
 
@@ -351,6 +394,17 @@ class DB:
             self.db_connection.rollback()
             raise e
         except Exception as e:
+            self.db_connection.rollback()
+            raise e
+
+    def logout(self, cookie_value: str) -> None:
+        try:
+            self.cursor.execute(
+                "DELETE FROM cookies WHERE value = ? AND key = 'auth_cookie'",
+                (cookie_value,),
+            )
+            self.db_connection.commit()
+        except sqlite3.Error as e:
             self.db_connection.rollback()
             raise e
 
@@ -452,8 +506,11 @@ class DB:
                     status,
                 ),
             )
+            self._validate_server_key(server_key)
             makedirs(f"web-server\\database\\files\\{user_id}", exist_ok=True)
-            open(f"web-server\\database\\files\\{user_id}\\{server_key}.txt", "wb")
+            file_path = self._safe_user_file_path(user_id, server_key)
+            with open(file_path, "wb"):
+                pass
 
             update_user_upload = """
             UPDATE users SET data_uploaded = ? WHERE id = ?
@@ -485,7 +542,7 @@ class DB:
         """
         try:
             user_id = self.check_cookie(cookie_value)
-            file_path = f"web-server\\database\\files\\{user_id}\\{server_key}.txt"
+            file_path = self._safe_user_file_path(user_id, server_key)
 
             while True:
                 try:
@@ -513,14 +570,15 @@ class DB:
                     continue
 
             check_file_complete = """
-            SELECT chunk_count FROM files WHERE server_key = ?
+            SELECT chunk_count FROM files WHERE server_key = ? AND owner_id = ?
             """
             count = (
-                self.cursor.execute(check_file_complete, (server_key,)).fetchone()[0]
+                self.cursor.execute(check_file_complete, (server_key, user_id)).fetchone()[0]
             )
             if index + 1 == count:
                 self.cursor.execute(
-                    "UPDATE files SET status = 1 WHERE server_key = ?", (server_key,)
+                    "UPDATE files SET status = 1 WHERE server_key = ? AND owner_id = ?",
+                    (server_key, user_id),
                 )
                 self.db_connection.commit()
 
@@ -593,7 +651,7 @@ class DB:
 
             self.db_connection.commit()
 
-            file_path = f"web-server/database/files/{user_id}/{server_key}.txt"
+            file_path = self._safe_user_file_path(user_id, server_key)
             if os.path.exists(file_path):
                 os.remove(file_path)
 
@@ -675,13 +733,13 @@ class DB:
             raise e
 
         try:
-            file_path = f"web-server\\database\\files\\{user_id}\\{server_key}.txt"
+            file_path = self._safe_user_file_path(user_id, server_key)
             with open(file_path, "r") as file:
                 file_content = file.read().split("\n")
 
-            file_size_sql = "SELECT size FROM files WHERE server_key = ?"
+            file_size_sql = "SELECT size FROM files WHERE server_key = ? AND owner_id = ?"
             file_size_result = self.cursor.execute(
-                file_size_sql, (server_key,)
+                file_size_sql, (server_key, user_id)
             ).fetchone()
             if file_size_result is None:
                 raise Exception("File does not exist") from None

@@ -1,8 +1,25 @@
 import os
 import json
+from urllib.parse import unquote
 import sass
 
 class Core:
+    @staticmethod
+    def _safe_path(base_dir: str, req_path: str):
+        if not req_path or "\x00" in req_path:
+            return None
+        decoded = unquote(req_path).replace("\\", "/")
+        if os.path.isabs(decoded) or decoded.startswith("/"):
+            return None
+        base_abs = os.path.abspath(base_dir)
+        target_abs = os.path.abspath(os.path.join(base_abs, decoded))
+        try:
+            if os.path.commonpath([base_abs, target_abs]) != base_abs:
+                return None
+        except ValueError:
+            return None
+        return target_abs
+
     @staticmethod
     def get_page(http_request: dict, response) -> dict:
         """
@@ -26,8 +43,13 @@ class Core:
             The function assumes the website pages are stored in '<current_directory>/web-server/website/pages/'
         """
         try:
-            file_path = f"{os.getcwd()}\\web-server\\website\\pages\\{http_request['path']}"
-            if not os.path.exists(file_path):
+            base_dir = os.path.join(os.getcwd(), "web-server", "website", "pages")
+            file_path = Core._safe_path(base_dir, http_request['path'])
+            if file_path is None:
+                response["headers"]["Content-Type"] = "text/html"
+                response["response_code"] = "403 Forbidden"
+                response["body"] = "<h1>403 Forbidden</h1>"
+            elif not os.path.isfile(file_path):
                 response["headers"]["Content-Type"] = "text/html"
                 response["response_code"] = "404 Not Found"
                 response["body"] = "<h1>404 Not Found</h1>"
@@ -70,14 +92,21 @@ class Core:
         """
         try:
             file_type = http_request['path'].split(".")[-1]
-            file_path = f"{os.getcwd()}\\web-server\\website\\resources\\{http_request['path']}"
-            if not os.path.exists(file_path):
+            base_dir = os.path.join(os.getcwd(), "web-server", "website", "resources")
+            file_path = Core._safe_path(base_dir, http_request['path'])
+            if file_path is None:
+                response["headers"]["Content-Type"] = "text/html"
+                response["response_code"] = "403 Forbidden"
+                response["body"] = "<h1>403 Forbidden</h1>"
+                return response
+            if not os.path.isfile(file_path):
+                response["headers"]["Content-Type"] = "text/html"
                 response["response_code"] = "404 Not Found"
                 response["body"] = "<h1>404 Not Found</h1>"
-            else:
-                with open(file_path, "rb") as file:
-                    file_content = file.read()
-                    response["response_code"] = "200 OK"
+                return response
+            with open(file_path, "rb") as file:
+                file_content = file.read()
+                response["response_code"] = "200 OK"
                                     
             match file_type:
                 case "ico":
@@ -121,15 +150,21 @@ class Core:
         """
         try:
             file_type = http_request['path'].split(".")[-1]
-            file_path = f"{os.getcwd()}\\web-server\\website\\scripts\\{http_request['path']}"
-            
-            if not os.path.exists(file_path):
+            base_dir = os.path.join(os.getcwd(), "web-server", "website", "scripts")
+            file_path = Core._safe_path(base_dir, http_request['path'])
+            if file_path is None:
+                response["headers"]["Content-Type"] = "text/html"
+                response["response_code"] = "403 Forbidden"
+                response["body"] = "<h1>403 Forbidden</h1>"
+                return response
+            if not os.path.isfile(file_path):
+                response["headers"]["Content-Type"] = "text/html"
                 response["response_code"] = "404 Not Found"
                 response["body"] = "<h1>404 Not Found</h1>"
-            else:
-                with open(file_path, "rb") as file:
-                    file_content = file.read()
-                    response["response_code"] = "200 OK"
+                return response
+            with open(file_path, "rb") as file:
+                file_content = file.read()
+                response["response_code"] = "200 OK"
                     
             match file_type:
                 case "js":
@@ -171,11 +206,15 @@ class Core:
         """
         try:
             file_type = http_request['path'].split(".")[-1]
-            file_path = f"{os.getcwd()}\\web-server\\website\\styles\\{http_request['path'].split('.')[0]}.scss"
-
-            
-            
-            if not os.path.exists(file_path):
+            base_dir = os.path.join(os.getcwd(), "web-server", "website", "styles")
+            style_rel = f"{os.path.splitext(http_request['path'])[0]}.scss"
+            file_path = Core._safe_path(base_dir, style_rel)
+            if file_path is None:
+                response["response_code"] = "403 Forbidden"
+                response["headers"]["Content-Type"] = "text/html"
+                response["body"] = "<h1>403 Forbidden</h1>"
+                return response
+            if not os.path.isfile(file_path):
                 response["response_code"] = "404 Not Found"
                 response["headers"]["Content-Type"] = "text/html"
                 response["body"] = "<h1>404 Not Found</h1>"

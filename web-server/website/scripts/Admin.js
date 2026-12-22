@@ -63,7 +63,13 @@ document.addEventListener("DOMContentLoaded", () => {
     setInterval(fetchUsers, 10000);
 });
 
-document.getElementById("logoutBtn").addEventListener("click", () => {
+document.getElementById("logoutBtn").addEventListener("click", async () => {
+  try {
+    await fetch("/users/logout", { method: "POST", credentials: "include" });
+  } catch (e) {
+    console.error("Logout request failed:", e);
+  }
+
   // Clear localStorage and sessionStorage
   localStorage.clear();
   sessionStorage.clear();
